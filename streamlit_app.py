@@ -9,17 +9,21 @@ AI 學習助手 — Streamlit 主應用程式
 5. 生成 Worksheet 或考試題目（使用 DeepSeek LLM）
 6. 配額管理（每位使用者 100 次免費提問）
 7. 管理員功能（查看/調整配額、匯出 CSV）
+8. 多語言支援（繁體中文/英文）
+9. Token 使用量監控與限速保護
 """
 
 import os
+import re
 import json
 import streamlit as st
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 from typing import Optional
 
 # ── 頁面設定（必須在第一個 st 指令之前） ──────────────────
 st.set_page_config(
-    page_title="AI 學習助手",
+    page_title="AI Learning Assistant",
     page_icon="📚",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -38,10 +42,9 @@ from utils.database import (
     update_kid,
     delete_kid,
     get_kid_by_id,
-    save_uploaded_file_record,
-    get_uploaded_files_by_user,
     record_usage,
     get_usage_records_by_user,
+    get_uploaded_files_by_user,
     get_connection,
     hash_password,
 )
@@ -57,6 +60,13 @@ from utils.auth import (
     render_oauth_section,
     _render_inline_oauth_buttons,
     handle_oauth_callback,
+)
+from utils.i18n import t, get_language, render_language_switcher
+from utils.token_tracker import (
+    record_token_usage,
+    is_rate_limited,
+    get_rate_limit_status,
+    render_rate_limit_warning,
 )
 from utils.parsers import (
     parse_file,
@@ -76,8 +86,12 @@ from utils.admin import render_admin_panel, is_first_login
 # ── 初始化 ────────────────────────────────────────────────
 
 def initialize_app() -> dict:
-    """初始化應用程式：載入設定、初始化資料庫、建立管理員帳號"""
+    """初始化應用程式：載入設定、初始化資料庫、建立管理員帳號、設定語言"""
     config = load_config()
+
+    # 初始化語言（預設繁體中文）
+    if "language" not in st.session_state:
+        st.session_state["language"] = "zh_TW"
 
     # 設定資料庫路徑
     db_path = config.get("LEARNING_DATABASE_PATH", "learning_app.db")
@@ -426,10 +440,17 @@ def render_unauthenticated_page(config: dict) -> None:
                 - 📝 一鍵生成練習題（Worksheet）
                 - 📋 自動生成模擬考試卷
                 - 👶 管理多個孩子的學習資料
-                - 💯 每位使用者 100 次免費生成
+                - 💯 每位使用者每年 30 次免費生成
+
+                🎯 **專案目的**：
+                本專案旨在協助基層家庭學生以經濟的方式獲得補習資料，並無盈利目的。
+
+                📞 **需要更多配額？**
+                - 聯繫 jacalwu2000@outlook.com 作特別安排
+                - 下載代碼自行部署（GitHub: kidsworksheet）
 
                 🚀 **快速開始**：
-                1. 註冊帳號或使用第三方登入
+                1. 註冊帳號或使用 Google 登入
                 2. 新增 Kid 並選擇年級
                 3. 上傳復習資料
                 4. 生成練習題或考試卷！
@@ -478,9 +499,9 @@ def render_authenticated_app(config: dict) -> None:
     elif page == "kids":
         render_kids_management(user)
     elif page == "upload":
-        render_upload_page(user)
-    elif page == "generate":
-        render_generate_page(user, config)
+        render_upload_and_generate_page(user, config)
+    elif page == "news":
+        render_news_analysis_page(user, config)
     elif page == "history":
         render_history_page(user)
     elif page == "change_password":
@@ -495,10 +516,10 @@ def render_authenticated_app(config: dict) -> None:
 
 def render_sidebar(user: dict, config: dict) -> None:
     """繪製側邊導覽欄"""
-    st.markdown("# 📚 AI 學習助手")
+    st.markdown(f"# {t('app_short_title')}")
 
     # 使用者資訊
-    st.markdown(f"### 👋 {user['username']}")
+    st.markdown(f"### {t('sidebar_welcome', username=user['username'])}")
 
     # 配額顯示
     credits = user.get("credits", 0)
@@ -509,31 +530,35 @@ def render_sidebar(user: dict, config: dict) -> None:
         credit_class = "credit-low"
 
     st.markdown(
-        f'<span class="{credit_class}">💯 剩餘配額：{credits} 次</span>',
+        f'<span class="{credit_class}">💯 {t("sidebar_credits", credits=credits)}</span>',
         unsafe_allow_html=True,
     )
+    st.caption("每年配額｜剩餘次數")
 
     if credits <= 0:
-        st.error("⚠️ 配額已用盡，無法生成新內容。請聯繫管理員。")
+        st.error(t("sidebar_credits_zero") + " jacalwu2000@outlook.com")
+    elif credits <= 10:
+        st.warning(t("sidebar_credits_low"))
 
     st.markdown("---")
 
     # 導覽選單
     nav_options = {
-        "dashboard": "🏠 首頁",
-        "kids": "👶 Kid 管理",
-        "upload": "📤 上傳資料",
-        "generate": "✨ 生成題目",
-        "history": "📋 使用紀錄",
-        "change_password": "🔑 修改密碼",
+        "dashboard": t("nav_dashboard"),
+        "kids": t("nav_kids"),
+        "upload": t("nav_upload"),
+        "generate": t("nav_generate"),
+        "news": t("nav_news"),
+        "history": t("nav_history"),
+        "change_password": t("nav_change_password"),
     }
 
     if user.get("is_admin"):
-        nav_options["admin"] = "🛠️ 管理員控制台"
+        nav_options["admin"] = t("nav_admin")
 
     # 使用 radio 作為導覽
     selected_label = st.radio(
-        "導覽選單",
+        t("sidebar_navigation"),
         options=list(nav_options.keys()),
         format_func=lambda x: nav_options[x],
         label_visibility="collapsed",
@@ -548,14 +573,28 @@ def render_sidebar(user: dict, config: dict) -> None:
     st.markdown("---")
 
     # 登出按鈕
-    if st.button("🚪 登出", use_container_width=True):
+    if st.button(t("nav_logout"), use_container_width=True):
         # 使用 Streamlit 內建 logout
         st.logout()
 
     # 部署模式標籤
     deployment = config.get("LEARNING_DEPLOYMENT", "local")
-    mode_label = "🟡 Mock 模式" if deployment == "local" else "🟢 雲端模式"
-    st.caption(f"運行模式：{mode_label}")
+    mode_label = t("sidebar_mode_local") if deployment == "local" else t("sidebar_mode_cloud")
+    st.caption(t("sidebar_running_mode", mode=mode_label))
+
+    # 語言切換器
+    st.markdown("---")
+    render_language_switcher()
+
+    # Token 使用量顯示（若為管理員）
+    if user.get("is_admin"):
+        st.markdown("---")
+        status = get_rate_limit_status()
+        st.caption(
+            f"📊 {t('rate_limit_hour')}: {status['hourly_used']:,} / {HOURLY_TOKEN_LIMIT:,}"
+        )
+        if status['is_limited']:
+            st.error("🚫 " + t("rate_limit_title"))
 
 
 # ── 首頁（Dashboard）───────────────────────────────────────
@@ -577,7 +616,7 @@ def render_dashboard(user: dict) -> None:
     with col2:
         st.metric("📄 生成次數", len(usage_records))
     with col3:
-        st.metric("💯 剩餘配額", user.get("credits", 0))
+        st.metric("💯 年度配額", f"{user.get('credits', 0)}/30")
     with col4:
         # 本月使用量
         current_month = datetime.now().strftime("%Y-%m")
@@ -592,18 +631,14 @@ def render_dashboard(user: dict) -> None:
     # 快速操作
     st.markdown("### ⚡ 快速操作")
 
-    qcol1, qcol2, qcol3 = st.columns(3)
+    qcol1, qcol2 = st.columns(2)
     with qcol1:
         if st.button("👶 管理 Kid", use_container_width=True):
             st.session_state["current_page"] = "kids"
             st.rerun()
     with qcol2:
-        if st.button("📤 上傳復習資料", use_container_width=True):
+        if st.button("📤 上傳並生成題目", use_container_width=True):
             st.session_state["current_page"] = "upload"
-            st.rerun()
-    with qcol3:
-        if st.button("✨ 生成練習題", use_container_width=True):
-            st.session_state["current_page"] = "generate"
             st.rerun()
 
     # 最近的 Kid 列表
@@ -634,6 +669,60 @@ def render_dashboard(user: dict) -> None:
             )
     else:
         st.info("📋 尚無使用紀錄。")
+
+    # 專案說明
+    st.markdown("---")
+    with st.expander("ℹ️ 關於本專案", expanded=False):
+        st.markdown("""
+        ### 🎯 專案目的
+
+        本專案（AI Learning Assistant）旨在協助基層家庭學生以經濟的方式獲得補習資料，並無盈利目的。
+
+        ### 💡 功能特色
+
+        - 上傳 PDF/Word 復習資料
+        - AI 自動生成練習題與考試卷
+        - 支援多種題型（選擇題、填充題、簡答題、申論題）
+
+        ### ⚠️ 配額限制
+
+        為控制成本並確保公平使用：
+        - 每位用戶每年可生成 **30 次**
+        - 每次生成最多使用 **10,000 tokens**
+
+        ### 🔒 隱私與版權保護
+
+        本平台採取以下措施保護用戶隱私與版權：
+
+        - **不保存文件**：所有上傳的 PDF/Word 檔案僅在本次會話中暫存提取文字內容
+        - **不訓練 AI**：上傳內容絕不會用於 AI 模型訓練
+        - **不分享資料**：不會分享或公開任何使用者資料
+        - **會話清除**：所有處理後的內容會話結束後自動清除
+
+        ### 📄 法律聲明
+
+        本平台僅提供「使用者自行上傳資料 → 系統生成復習題目」的工具服務。
+        平台不會：
+
+        - 保存使用者上傳的 PDF / Word 檔案
+        - 將內容用於 AI 模型訓練
+        - 分享或公開任何使用者資料
+        - 將內容提供給第三方（除 AI 模型 API 必要處理外）
+
+        所有上傳內容均由使用者自行提供，使用者需自行確保其資料不侵犯第三方版權或隱私。
+        平台僅作為技術工具，不對使用者上傳內容承擔法律責任。
+
+        若使用者上傳受版權保護的教材，本平台僅在使用者授權下進行個人學習用途的內容處理，
+        不進行任何形式的再散布或保存。
+
+        ### 📞 需要更多配額？
+
+        若您的孩子有較多的練習資料生成需求，您可以：
+        - 📧 聯繫 jacalwu2000@outlook.com 作特別安排
+        - 💻 下載本專案代碼自行部署（GitHub: kidsworksheet）
+
+        感謝您的理解與支持！
+        """)
 
 
 # ── Kid 管理頁面 ──────────────────────────────────────────
@@ -716,13 +805,27 @@ def render_kids_management(user: dict) -> None:
 
 # ── 上傳頁面 ──────────────────────────────────────────────
 
-def render_upload_page(user: dict) -> None:
+def render_upload_and_generate_page(user: dict, config: dict) -> None:
     """繪製檔案上傳與解析頁面"""
     st.markdown(
         '<div class="main-header">📤 上傳復習資料</div>',
         unsafe_allow_html=True,
     )
-    st.caption("上傳 PDF 或 Word (.docx) 復習資料，系統將自動解析內容。")
+    st.caption("上傳 PDF 或 Word (.docx) 復習資料，系統將直接生成題目（不保存文件）")
+
+    # 版權說明
+    st.info("""
+    🔒 **隱私與版權保護**
+
+    本平台不會保存您上傳的任何文件，僅會暫時提取文字內容用於生成題目。
+    所有內容僅在本次會話中處理，會話結束後將自動清除。
+
+    - ❌ 不保存原始 PDF / Word 檔案
+    - ❌ 不將內容用於 AI 模型訓練
+    - ❌ 不分享或公開任何使用者資料
+
+    如需詳細說明，請參閱「關於本專案」區塊。
+    """)
 
     kids = get_kids_by_user(user["id"])
 
@@ -740,91 +843,234 @@ def render_upload_page(user: dict) -> None:
     )
     selected_kid_id = kid_options[selected_kid_label]
 
-    # 上傳檔案
+    st.markdown("---")
+
+    # 檔案上傳與生成設定
     uploaded_file = st.file_uploader(
         "選擇 PDF 或 Word (.docx) 檔案",
         type=["pdf", "docx", "doc"],
         key="file_uploader",
         help="支援 PDF（含多頁、圖片）與 Word 格式",
+        accept_multiple_files=True,
     )
 
-    # OCR 選項（僅 PDF）
-    use_ocr = False
-    file_type = None
-    if uploaded_file is not None:
-        file_type = os.path.splitext(uploaded_file.name)[1].lower()
-        if file_type == ".pdf":
-            use_ocr = st.checkbox(
-                "🔍 啟用 OCR 掃描",
-                value=False,
-                help="對 PDF 中的圖片進行文字辨識（需安裝 Tesseract 與 Poppler）",
+    if uploaded_file:
+        if isinstance(uploaded_file, list):
+            uploaded_files = uploaded_file
+        else:
+            uploaded_files = [uploaded_file]
+
+        st.markdown(f"已選擇 **{len(uploaded_files)}** 個檔案")
+
+        # 生成類型選擇
+        col_type, col_search = st.columns([2, 1])
+        with col_type:
+            generate_type = st.radio(
+                "生成類型",
+                options=["worksheet", "exam"],
+                format_func=lambda x: "📝 練習題（Worksheet）" if x == "worksheet" else "📋 考試卷（Exam）",
+                horizontal=True,
             )
 
-    if uploaded_file is not None:
+        with col_search:
+            use_search = st.checkbox(
+                "🌐 使用網路搜尋補充資料",
+                value=False,
+                help="啟用後將搜尋相關補充資料，提升題目豐富度",
+            )
+
+        # 自訂 Prompt
+        user_prompt_hint = st.text_area(
+            "自訂生成提示（選填）",
+            height=80,
+            placeholder="例如：題目要簡單一點、多出選擇題、加入生活化的例子...",
+            help="在此輸入對題目生成的額外要求",
+        )
+
         st.markdown("---")
 
-        # 檔案資訊
-        file_size_kb = len(uploaded_file.getvalue()) / 1024
-        st.markdown(f"**📄 檔案名稱**：{uploaded_file.name}")
-        st.markdown(f"**📏 檔案大小**：{file_size_kb:.1f} KB")
+        # 生成按鈕
+        if st.button("🚀 開始生成題目", type="primary", use_container_width=True):
+            # 檢查配額
+            credits = user.get("credits", 0)
+            if credits <= 0:
+                st.error("❌ 您的配額已用盡，無法生成新內容。請聯繫 jacalwu2000@outlook.com 作特別安排。")
+                return
 
-        if file_type == ".pdf":
-            page_count = get_pdf_page_count(uploaded_file.getvalue())
-            st.markdown(f"**📑 頁數**：{page_count}")
+            # 檢查限速
+            is_limited, _ = is_rate_limited()
+            if is_limited:
+                render_rate_limit_warning()
+                return
 
-        # 解析按鈕
-        if st.button("🔍 預覽檔案資料", use_container_width=True, key="btn_parse"):
-            with st.spinner("正在解析檔案內容..."):
-                parsed = parse_file(
-                    uploaded_file.getvalue(),
-                    uploaded_file.name,
-                    use_ocr=use_ocr,
-                )
+            # 取得選中的 Kid
+            selected_kid = None
+            for k in kids:
+                if k["id"] == selected_kid_id:
+                    selected_kid = k
+                    break
 
-                # 儲存解析結果到 session state（以便生成頁面使用）
-                st.session_state["last_parsed"] = parsed
-                st.session_state["last_parsed_file_name"] = uploaded_file.name
-                st.session_state["last_parsed_kid_id"] = selected_kid_id
+            if not selected_kid:
+                st.error("❌ 無法找到選擇的 Kid")
+                return
 
-                # 儲存到資料庫
-                content_json = get_parsed_json_for_display(parsed)
-                page_count = parsed.get("metadata", {}).get("pages", 0)
-                save_uploaded_file_record(
-                    user["id"],
-                    uploaded_file.name,
-                    file_type or "unknown",
-                    kid_id=selected_kid_id,
-                    page_count=page_count,
-                    parsed_json=content_json,
-                )
+            # 處理所有上傳的檔案
+            all_content = []
+            file_names = []
 
-                st.success("✅ 檔案解析完成！")
+            with st.spinner(f"正在處理 {len(uploaded_files)} 個檔案..."):
+                for file in uploaded_files:
+                    try:
+                        # 判斷是否需要 OCR
+                        file_type = os.path.splitext(file.name)[1].lower()
+                        use_ocr = file_type == ".pdf"
 
-                # 顯示解析結果
-                st.markdown("### 📋 解析結果")
+                        # 解析檔案（不保存，僅提取內容）
+                        parsed = parse_file(
+                            file.getvalue(),
+                            file.name,
+                            use_ocr=use_ocr,
+                        )
 
-                # Metadata
-                st.json(parsed.get("metadata", {}))
+                        # 提取文字內容
+                        content = format_parsed_content(parsed)
+                        all_content.append(content)
+                        file_names.append(file.name)
+                    except Exception as e:
+                        st.error(f"處理檔案 {file.name} 時發生錯誤：{str(e)}")
 
-                # 內容預覽
-                formatted = format_parsed_content(parsed)
-                preview = formatted[:3000]
-                if len(formatted) > 3000:
-                    preview += f"\n\n...（共 {len(formatted)} 字元，僅顯示前 3000 字元）"
+            if not all_content:
+                st.error("❌ 無法提取任何檔案內容，請檢查檔案格式。")
+                return
 
-                with st.expander("📝 內容預覽", expanded=True):
-                    st.text_area(
-                        "解析內容",
-                        preview,
-                        height=300,
-                        key="parsed_preview",
-                        disabled=True,
+            # 合併所有內容
+            merged_content = "\n\n---\n\n".join(all_content)
+
+            # 顯示內容預覽
+            with st.expander("📝 查看提取的內容（會話結束後將清除）"):
+                preview = merged_content[:2000]
+                if len(merged_content) > 2000:
+                    preview += f"\n\n...（共 {len(merged_content)} 字元，僅顯示前 2000 字元）"
+                st.text(preview)
+
+            st.markdown("---")
+
+            # 執行生成
+            if st.button("✨ 確認生成", type="primary", use_container_width=True, key="btn_confirm_generate"):
+                # 扣除配額
+                if not deduct_credit(user["id"]):
+                    st.error("❌ 配額扣除失敗，請聯繫管理員。")
+                    return
+
+                # 顯示進度
+                progress_bar = st.progress(0, "正在準備生成...")
+                status_text = st.empty()
+
+                try:
+                    progress_bar.progress(20, "正在處理復習資料內容...")
+                    status_text.info("📝 正在分析復習資料內容...")
+
+                    progress_bar.progress(40, "正在呼叫 AI 模型...")
+                    status_text.info("🤖 正在呼叫 AI 模型生成題目...")
+
+                    # 生成
+                    markdown_content, model_used, token_usage = generate_document(
+                        merged_content,
+                        selected_kid["name"],
+                        selected_kid["grade"],
+                        generate_type,
+                        use_search=use_search,
+                        config=config,
+                        user_prompt_hint=user_prompt_hint,
                     )
 
-                st.info(
-                    "💡 解析完成！請前往「✨ 生成題目」頁面，"
-                    "選擇此檔案來生成練習題或考試卷。"
-                )
+                    progress_bar.progress(70, "正在建立下載檔案...")
+                    status_text.info("📄 正在建立 Word 文件...")
+
+                    # 建立下載檔案
+                    docx_bytes, filename = create_docx_download(
+                        markdown_content, generate_type, selected_kid["name"]
+                    )
+
+                    # 記錄 token 使用量
+                    if token_usage and isinstance(token_usage, dict):
+                        record_token_usage(
+                            user_id=user["id"],
+                            prompt_tokens=token_usage.get("prompt_tokens", 0),
+                            completion_tokens=token_usage.get("completion_tokens", 0),
+                            total_tokens=token_usage.get("total_tokens", 0),
+                            model=model_used,
+                        )
+
+                    # 記錄使用記錄（僅記錄檔名，不記錄內容）
+                    record_file_name = " + ".join(file_names)
+                    token_json = json.dumps(token_usage) if token_usage else None
+                    record_usage(
+                        user["id"],
+                        generate_type,
+                        kid_id=selected_kid["id"],
+                        file_name=record_file_name,
+                        token_usage=token_json,
+                    )
+
+                    progress_bar.progress(100, "完成！")
+                    status_text.success("✅ 生成完成！")
+
+                    # 更新 session state 中的配額
+                    st.session_state["user"]["credits"] -= 1
+
+                    # 顯示結果
+                    st.markdown("---")
+                    st.markdown("### 🎉 生成結果")
+
+                    # 顯示內容
+                    with st.expander("📝 查看內容", expanded=True):
+                        st.markdown(markdown_content)
+
+                    # 下載按鈕
+                    st.download_button(
+                        label=f"📥 下載 Word 檔案（{filename}）",
+                        data=docx_bytes,
+                        file_name=filename,
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        use_container_width=True,
+                    )
+
+                    # Token 用量顯示
+                    is_real = is_real_generation(config)
+                    col_info1, col_info2 = st.columns(2)
+                    with col_info1:
+                        st.caption(
+                            f"🤖 模型：{model_used} | "
+                            f"{'🟢 真實生成' if is_real else '🟡 Mock 模式'}"
+                        )
+                        st.caption(f"💯 剩餘配額：{st.session_state['user']['credits']} 次")
+                    with col_info2:
+                        if token_usage:
+                            prompt_t = token_usage.get("prompt_tokens", 0)
+                            completion_t = token_usage.get("completion_tokens", 0)
+                            total_t = token_usage.get("total_tokens", 0)
+                            st.caption(f"🔢 Token 用量：{total_t:,}（輸入 {prompt_t:,} + 輸出 {completion_t:,}）")
+                        else:
+                            st.caption("🔢 Token 用量：Mock 模式，無實際消耗")
+
+                    st.info(
+                        "💡 **重要提示**：生成的題目僅在本次會話中顯示，"
+                        "請務必下載 Word 檔案保存。會話結束後，所有內容將自動清除。"
+                    )
+
+                except Exception as e:
+                    progress_bar.empty()
+                    status_text.error(f"❌ 生成失敗：{str(e)}")
+                    st.error(
+                        "生成過程中發生錯誤。請確認 API 設定正確，"
+                        "或將 LEARNING_DEPLOYMENT 設為 'local' 使用 Mock 模式測試。"
+                    )
+
+    st.markdown("---")
+
+    # 會話清除說明
+    st.caption("⚠️ 所有上傳的檔案和生成的內容僅在本次瀏覽器會話中暫存，會話結束後將自動清除。")
 
     # 上傳歷史
     st.markdown("---")
@@ -843,283 +1089,242 @@ def render_upload_page(user: dict) -> None:
         st.info("尚無上傳紀錄。")
 
 
-# ── 生成題目頁面 ──────────────────────────────────────────
+# ── 新聞分析頁面 ──────────────────────────────────────────
 
-def render_generate_page(user: dict, config: dict) -> None:
-    """繪製生成 worksheet/exam 頁面"""
+def render_news_analysis_page(user: dict, config: dict) -> None:
+    """繪製新聞分析頁面：輸入網址 → 選擇類型 → 結構化抽取 → 下載 JSON"""
+    from utils.news_analysis import (
+        analyse_url,
+        CATEGORY_EDUCATION,
+        CATEGORY_FINANCE,
+        CATEGORY_LABELS,
+    )
+
     st.markdown(
-        '<div class="main-header">✨ 生成題目</div>',
+        '<div class="main-header">📰 新聞分析</div>',
         unsafe_allow_html=True,
     )
-    st.caption("根據上傳的復習資料，使用 AI 生成練習題或考試卷。")
+    st.caption("輸入新聞網址，AI 自動抽取結構化資訊並分類，可下載 JSON")
 
-    # 檢查配額
-    credits = user.get("credits", 0)
-    if credits <= 0:
-        st.error("❌ 您的配額已用盡，無法生成新內容。請聯繫管理員（jacalwu）調整配額。")
-        return
+    st.info("""
+    🔒 **隱私說明**
 
-    kids = get_kids_by_user(user["id"])
-    if not kids:
-        st.warning("⚠️ 請先新增 Kid 後再生成題目。")
-        return
+    系統僅抓取該網址的公開正文內容用於本次分析，不會保存新聞內容，
+    分析結果只存在於目前工作階段。
+    """)
 
-    # 取得上傳紀錄
-    uploads = get_uploaded_files_by_user(user["id"])
-    has_parsed_in_session = "last_parsed" in st.session_state
+    # 1. 輸入網址
+    url = st.text_input(
+        "🌐 新聞網址",
+        placeholder="https://example.com/news/article",
+        key="news_url_input",
+    )
 
-    col_left, col_right = st.columns([1, 1])
-
-    with col_left:
-        st.markdown("### ⚙️ 生成設定")
-
-        # 選擇 Kid
-        kid_options = {f"{k['name']}（{k['grade']}）": k for k in kids}
-        selected_kid_label = st.selectbox(
-            "選擇 Kid", list(kid_options.keys()), key="gen_kid_select"
-        )
-        selected_kid = kid_options[selected_kid_label]
-
-        # 選擇生成類型
-        generate_type = st.radio(
-            "生成類型",
-            options=["worksheet", "exam"],
-            format_func=lambda x: "📝 練習題（Worksheet）" if x == "worksheet" else "📋 考試卷（Exam）",
-            key="gen_type",
-        )
-
-        # 是否使用網路搜尋
-        use_search = st.checkbox(
-            "🌐 使用網路搜尋補充資料",
-            value=False,
-            help="啟用後將搜尋相關補充資料，提升題目豐富度",
-        )
-
-        # 顯示使用說明
-        type_desc = {
-            "worksheet": "生成包含選擇題、填充題、簡答題的練習題，適合日常復習。",
-            "exam": "生成包含選擇題、填充題、申論題的正式考試卷，附配分與評分標準。",
-        }
-        st.info(type_desc.get(generate_type, ""))
-
-    with col_right:
-        st.markdown("### 📄 復習資料來源")
-
-        source_option = st.radio(
-            "選擇資料來源",
-            options=["files", "latest", "paste"],
-            format_func=lambda x: {
-                "files": "📚 從上傳紀錄選擇（可多選）",
-                "latest": "🆕 使用最近解析的檔案",
-                "paste": "📋 直接貼上文字內容",
-            }.get(x, x),
-            key="source_option",
-        )
-
-        content_text = ""
-        selected_files_info = []  # 記錄選中檔案資訊，供 record_usage 使用
-
-        if source_option == "files":
-            if uploads:
-                # 多選檔案
-                file_options = {}
-                for u in uploads:
-                    label = f"📄 {u['file_name']}（{u['file_type']}｜{u['page_count']}頁｜{u['created_at'][:19] if u['created_at'] else 'N/A'}）"
-                    file_options[label] = u
-
-                selected_labels = st.multiselect(
-                    "選擇要使用的檔案（可多選）",
-                    options=list(file_options.keys()),
-                    key="multi_file_select",
-                    help="選中的檔案內容將會合併後一起生成題目",
-                )
-
-                if selected_labels:
-                    merged_parts = []
-                    for label in selected_labels:
-                        u = file_options[label]
-                        selected_files_info.append(u)
-                        # 從 DB 讀取解析內容
-                        parsed_json_str = u.get("parsed_json") or "{}"
-                        try:
-                            import json as json_lib
-                            parsed_data = json_lib.loads(parsed_json_str)
-                            file_content = format_parsed_content(parsed_data)
-                        except Exception:
-                            file_content = parsed_json_str
-
-                        merged_parts.append(
-                            f"### 檔案：{u['file_name']}\n\n{file_content}"
-                        )
-
-                    content_text = "\n\n---\n\n".join(merged_parts)
-                    st.success(f"✅ 已載入 {len(selected_labels)} 個檔案（合計 {len(content_text)} 字元）")
-
-                    with st.expander("📝 合併內容預覽"):
-                        preview = content_text[:2000]
-                        if len(content_text) > 2000:
-                            preview += f"\n\n...（共 {len(content_text)} 字元，僅顯示前 2000 字元）"
-                        st.text(preview)
-                else:
-                    st.info("請從上方列表中選擇至少一個檔案。")
-            else:
-                st.warning("尚無上傳紀錄，請先前往「📤 上傳資料」頁面上傳並解析檔案。")
-                if st.button("前往上傳頁面"):
-                    st.session_state["current_page"] = "upload"
-                    st.rerun()
-
-        elif source_option == "latest":
-            if has_parsed_in_session:
-                parsed = st.session_state["last_parsed"]
-                file_name = st.session_state.get("last_parsed_file_name", "未知")
-                content_text = format_parsed_content(parsed)
-                st.success(f"✅ 已載入：{file_name}（{len(content_text)} 字元）")
-                with st.expander("📝 預覽內容"):
-                    st.text(content_text[:1500] + ("..." if len(content_text) > 1500 else ""))
-            else:
-                st.warning("尚未解析任何檔案，請先前往「📤 上傳資料」頁面上傳並解析檔案。")
-                if st.button("前往上傳頁面"):
-                    st.session_state["current_page"] = "upload"
-                    st.rerun()
-        else:
-            content_text = st.text_area(
-                "請貼上復習資料內容",
-                height=250,
-                placeholder="在此貼上要生成題目的文字內容...",
-                key="pasted_content",
-            )
-
-    st.markdown("---")
-
-    # ── 使用者自訂 Prompt 微調 ────────────────────────────
-    st.markdown("### ✏️ 微調選項（選填）")
-    user_prompt_hint = st.text_area(
-        "自訂生成提示",
-        height=80,
-        placeholder="例如：題目要簡單一點、多出選擇題、加入生活化的例子、重點放在第三章...",
-        help="在此輸入對題目生成的額外要求。輸入內容會經過安全過濾以防注入攻擊。",
-        key="user_prompt_hint",
+    # 2. 選擇分析類型
+    category = st.radio(
+        "📂 分析類型",
+        options=[CATEGORY_EDUCATION, CATEGORY_FINANCE],
+        format_func=lambda x: (
+            "1️⃣ 教育類 — 關鍵資訊、影響年級／科目／年份／考試"
+            if x == CATEGORY_EDUCATION
+            else "2️⃣ 金融類 — 金融實體、消息來源、展望影響"
+        ),
+        key="news_category_radio",
+        horizontal=True,
     )
 
     st.markdown("---")
 
-    # 生成按鈕
-    gen_col1, gen_col2 = st.columns([3, 1])
-    with gen_col1:
-        generate_btn = st.button(
-            f"🚀 生成{'練習題' if generate_type == 'worksheet' else '考試卷'}（消耗 1 點配額）",
-            use_container_width=True,
-            type="primary",
-            disabled=(not content_text),
-        )
-    with gen_col2:
-        st.markdown(f'<span class="credit-badge">剩餘：{credits} 次</span>', unsafe_allow_html=True)
+    # 3. 執行分析
+    if st.button("🔍 開始分析", type="primary", use_container_width=True, key="btn_news_analyse"):
+        if not url or not url.strip():
+            st.warning("⚠️ 請先輸入新聞網址。")
+            return
 
-    if generate_btn and content_text:
-        # 扣除配額
         if not deduct_credit(user["id"]):
             st.error("❌ 配額扣除失敗，請聯繫管理員。")
             return
 
-        # 顯示進度
-        progress_bar = st.progress(0, "正在準備生成...")
-        status_text = st.empty()
+        progress = st.progress(0, "正在準備...")
+        status = st.empty()
 
         try:
-            # 更新進度
-            progress_bar.progress(20, "正在處理復習資料...")
-            status_text.info("📝 正在分析復習資料內容...")
+            progress.progress(15, "正在抓取網頁正文...")
+            status.info("🌐 正在抓取網頁並提取正文...")
 
-            # 生成
-            progress_bar.progress(40, "正在呼叫 AI 模型...")
-            status_text.info("🤖 正在呼叫 AI 模型生成題目...")
+            result = analyse_url(url.strip(), category, config=config)
 
-            markdown_content, model_used, token_usage = generate_document(
-                content_text,
-                selected_kid["name"],
-                selected_kid["grade"],
-                generate_type,
-                use_search=use_search,
-                config=config,
-                user_prompt_hint=user_prompt_hint,
+            progress.progress(85, "正在整理分析結果...")
+            status.info("📊 正在整理結構化結果...")
+
+            # 記錄 token 用量
+            usage = result["meta"].get("token_usage") or {}
+            if usage and isinstance(usage, dict):
+                try:
+                    record_token_usage(
+                        user_id=user["id"],
+                        prompt_tokens=usage.get("prompt_tokens", 0),
+                        completion_tokens=usage.get("completion_tokens", 0),
+                        total_tokens=usage.get("total_tokens", 0),
+                        model=result["meta"].get("model", "unknown"),
+                    )
+                except Exception:
+                    pass  # token 記錄失敗不影響分析結果
+
+            if "user" in st.session_state:
+                st.session_state["user"]["credits"] -= 1
+
+            progress.progress(100, "完成！")
+            status.success("✅ 分析完成！")
+            st.session_state["news_result"] = result
+            st.session_state["news_result_url"] = url.strip()
+
+        except ValueError as exc:
+            progress.empty()
+            status.error(f"⚠️ {exc}")
+        except Exception as exc:  # noqa: BLE001 - 顯示給使用者的錯誤訊息
+            progress.empty()
+            status.error(f"❌ 分析失敗：{exc}")
+
+    # 4. 顯示結果（存在 session state，避免 rerun 後消失）
+    result = st.session_state.get("news_result")
+    if not result:
+        return
+
+    st.markdown("---")
+    st.markdown("### 📊 分析結果")
+
+    meta = result["meta"]
+    data = result["data"]
+    cat_label = meta.get("category_label", CATEGORY_LABELS.get(meta.get("category"), ""))
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("📂 類型", cat_label)
+    with col2:
+        st.metric("🤖 模型", meta.get("model", "N/A"))
+    with col3:
+        usage = meta.get("token_usage") or {}
+        st.metric("🔢 Token", usage.get("total_tokens", 0))
+
+    st.caption(
+        f"來源：{meta.get('source', '')}　|　"
+        f"標題：{meta.get('title', 'N/A')}　|　"
+        f"正文長度：{meta.get('article_chars', 0)} 字元"
+    )
+
+    # 摘要
+    st.markdown("#### 📝 摘要")
+    st.write(data.get("summary") or "（無）")
+
+    if meta.get("category") == CATEGORY_EDUCATION:
+        _render_education_result(data)
+    else:
+        _render_finance_result(data)
+
+    # JSON 完整內容與下載
+    with st.expander("📄 查看完整 JSON"):
+        st.json(result)
+
+    json_bytes = json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")
+    safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", urlparse(url.strip()).netloc)[:40] or "news"
+    filename = f"news_{meta.get('category', 'analysis')}_{safe_name}.json"
+    st.download_button(
+        label="⬇️ 下載 JSON",
+        data=json_bytes,
+        file_name=filename,
+        mime="application/json",
+        use_container_width=True,
+        key="btn_download_news_json",
+    )
+
+
+def _render_education_result(data: dict) -> None:
+    """顯示教育類分析結果"""
+    key_info = data.get("key_info") or {}
+    impact = data.get("impact") or {}
+
+    st.markdown("#### 🔑 關鍵資訊")
+    st.write(f"**事件**：{key_info.get('event') or '（無）'}")
+    if key_info.get("date"):
+        st.write(f"**日期**：{key_info['date']}")
+    if key_info.get("location"):
+        st.write(f"**地點**：{key_info['location']}")
+    for label, key in (("相關人物", "people"), ("相關機構", "organisations"), ("涉及學科", "subjects")):
+        items = key_info.get(key) or []
+        if items:
+            st.write(f"**{label}**：{', '.join(items)}")
+
+    st.markdown("#### 🎓 影響評估")
+
+    grades = impact.get("grade_levels") or []
+    if grades:
+        st.markdown("**影響年級**")
+        for g in grades:
+            st.write(f"- {g.get('level', '')}：{g.get('note', '')}")
+
+    subjects = impact.get("subjects") or []
+    if subjects:
+        st.markdown("**影響科目**")
+        for s in subjects:
+            st.write(f"- {s.get('name', '')}（{s.get('relevance', '')}）：{s.get('reason', '')}")
+
+    years = impact.get("years") or []
+    if years:
+        st.write(f"**影響年份**：{', '.join(years)}")
+
+    exams = impact.get("exams") or []
+    if exams:
+        st.markdown("**影響考試**")
+        for e in exams:
+            st.write(f"- {e.get('name', '')}（{e.get('relevance', '')}）：{e.get('reason', '')}")
+
+    tags = data.get("tags") or []
+    if tags:
+        st.write(f"**標籤**：{', '.join(tags)}")
+
+
+def _render_finance_result(data: dict) -> None:
+    """顯示金融類分析結果"""
+    st.write(f"**整體語調**：{data.get('overall_tone', 'N/A')}")
+
+    tags = data.get("tags") or []
+    if tags:
+        st.write(f"**標籤**：{', '.join(tags)}")
+
+    key_points = data.get("key_points") or []
+    if key_points:
+        st.markdown("#### 🔑 關鍵重點")
+        for point in key_points:
+            st.write(f"- {point}")
+
+    entities = data.get("entities") or []
+    if entities:
+        st.markdown("#### 🏢 金融實體")
+        for e in entities:
+            ticker = f"（{e['ticker']}）" if e.get("ticker") else ""
+            st.write(f"- **{e.get('name', '')}**{ticker} — {e.get('type', '')} — {e.get('sentiment', '')}")
+            if e.get("evidence"):
+                st.caption(f"　依據：{e['evidence']}")
+
+    sources = data.get("sources") or []
+    if sources:
+        st.markdown("#### 📰 消息來源")
+        for s in sources:
+            st.write(f"- **{s.get('name', '')}** — {s.get('type', '')}")
+            if s.get("quote"):
+                st.caption(f"　引用：{s['quote']}")
+
+    outlook = data.get("outlook") or []
+    if outlook:
+        st.markdown("#### 🔮 展望影響")
+        for o in outlook:
+            st.write(
+                f"- **{o.get('target', '')}** — {o.get('direction', '')} — "
+                f"{o.get('timeframe', '')} — 信心度 {o.get('confidence', '')}"
             )
-
-            progress_bar.progress(70, "正在建立下載檔案...")
-            status_text.info("📄 正在建立 Word 文件...")
-
-            # 建立下載檔案
-            docx_bytes, filename = create_docx_download(
-                markdown_content, generate_type, selected_kid["name"]
-            )
-
-            # 記錄使用（含 token 用量）
-            import json as json_lib
-            if selected_files_info:
-                record_file_name = " + ".join(
-                    u["file_name"] for u in selected_files_info
-                )
-            else:
-                record_file_name = st.session_state.get("last_parsed_file_name", "")
-            token_json = json_lib.dumps(token_usage) if token_usage else None
-            record_usage(
-                user["id"],
-                generate_type,
-                kid_id=selected_kid["id"],
-                file_name=record_file_name,
-                token_usage=token_json,
-            )
-
-            progress_bar.progress(100, "完成！")
-            status_text.success("✅ 生成完成！")
-
-            # 更新 session state 中的配額
-            st.session_state["user"]["credits"] -= 1
-
-            # 顯示結果
-            st.markdown("---")
-            st.markdown("### 🎉 生成結果")
-
-            # 顯示內容
-            with st.expander("📝 查看內容", expanded=True):
-                st.markdown(markdown_content)
-
-            # 下載按鈕
-            st.download_button(
-                label=f"📥 下載 Word 檔案（{filename}）",
-                data=docx_bytes,
-                file_name=filename,
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True,
-            )
-
-            # ── Token 用量資訊 ─────────────────────────────
-            is_real = is_real_generation(config)
-            col_info1, col_info2 = st.columns(2)
-            with col_info1:
-                st.caption(
-                    f"🤖 模型：{model_used} | "
-                    f"{'🟢 真實生成' if is_real else '🟡 Mock 模式'}"
-                )
-                st.caption(f"💯 剩餘配額：{st.session_state['user']['credits']} 次")
-            with col_info2:
-                if token_usage:
-                    prompt_t = token_usage.get("prompt_tokens", 0)
-                    completion_t = token_usage.get("completion_tokens", 0)
-                    total_t = token_usage.get("total_tokens", 0)
-                    st.caption(f"🔢 Token 用量：{total_t:,}（輸入 {prompt_t:,} + 輸出 {completion_t:,}）")
-                else:
-                    st.caption("🔢 Token 用量：Mock 模式，無實際消耗")
-
-            # 提示重新整理配額
-            st.info("💡 配額已更新，請查看側邊欄確認剩餘次數。")
-
-        except Exception as e:
-            progress_bar.empty()
-            status_text.error(f"❌ 生成失敗：{str(e)}")
-            st.error(
-                "生成過程中發生錯誤。請確認 API 設定正確，"
-                "或將 LEARNING_DEPLOYMENT 設為 'local' 使用 Mock 模式測試。"
-            )
+            if o.get("impact"):
+                st.caption(f"　影響：{o['impact']}")
 
 
 # ── 使用紀錄頁面 ──────────────────────────────────────────
