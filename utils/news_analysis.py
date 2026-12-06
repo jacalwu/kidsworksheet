@@ -1,15 +1,21 @@
 """
-新聞分析模組：輸入網址，抓取正文後用 LLM 做結構化分類，輸出 JSON。
+新聞分析模組：輸入網址或上傳 PDF，抽取正文後用 LLM 做結構化分類，輸出 JSON；
+並可基於該正文進行多輪問答。
 
 兩種分析類型：
 - education：教育類 — 抽取關鍵資訊，評估影響年級／科目／年份／考試
   （DSE、JUPAS、IELTS、TOEFL、SAT、其他）
 - finance：金融類 — 抽取金融實體、消息來源、展望影響
 
+輸入來源：
+- url：requests + trafilatura 抓取網頁正文
+- pdf：PyMuPDF4LLM 讀取 PDF（從 bytes 直接開，不落盤）
+
 設計原則：
-- 只依賴 utils.generator.load_config / call_llm，沿用既有 DeepSeek 設定與 token 統計
+- 只依賴 utils.generator.load_config，沿用既有 DeepSeek 設定
 - LLM 回覆經過寬鬆 JSON 解析 + 欄位正規化，保證輸出結構穩定
 - 所有抽取結果皆附 evidence（原文依據），便於人工覆核
+- 問答以正文為唯一知識來源，不引入外部知識
 """
 
 from __future__ import annotations
@@ -165,7 +171,58 @@ FINANCE_TEMPLATE = """{
 }"""
 
 
-# ── 網址抓取與正文抽取 ────────────────────────────────────
+# ── 正文抽取（網址 / PDF）──────────────────────────────────
+
+def extract_pdf(file_bytes: bytes, filename: str = "") -> tuple[str, dict]:
+    """用 PyMuPDF4LLM 從 PDF bytes 抽取 Markdown 正文（不落盤）。
+
+    Args:
+        file_bytes: 上傳的 PDF 原始位元組
+        filename: 原始檔名，僅用於 metadata
+
+    Returns:
+        tuple[str, dict]: (Markdown 正文, metadata)
+    """
+    if not file_bytes:
+        raise ValueError("PDF 檔案內容為空")
+
+    try:
+        import pymupdf
+        import pymupdf4llm
+    except ImportError as exc:
+        raise RuntimeError(
+            "缺少 pymupdf4llm 相依套件，請確認 requirements.txt 已安裝"
+        ) from exc
+
+    try:
+        doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"無法開啟 PDF：{exc}") from exc
+
+    page_count = doc.page_count
+    try:
+        if page_count < 1:
+            raise ValueError("PDF 沒有任何頁面")
+        text = pymupdf4llm.to_markdown(doc) or ""
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"PDF 正文抽取失敗：{exc}") from exc
+    finally:
+        doc.close()
+
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) < 20:
+        raise ValueError("無法從 PDF 抽取足夠文字（可能是掃描件，需要 OCR）")
+
+    meta = {
+        "source_type": "pdf",
+        "source": filename or "uploaded.pdf",
+        "title": filename or "",
+        "page_count": page_count,
+    }
+    return text, meta
+
 
 def fetch_article(url: str, timeout: int = 20) -> tuple[str, dict]:
     """抓取網址並抽取正文與 metadata。
@@ -548,10 +605,130 @@ def analyse_article(
         "article_chars": len(article),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     })
-    return {"meta": out_meta, "data": normalised}
+    # article 仅用于后续问答，UI 展示/下载前会剥离，避免 JSON 被正文撑大
+    return {"meta": out_meta, "data": normalised, "article": article}
 
 
 def analyse_url(url: str, category: str, config: Optional[dict] = None) -> dict:
     """抓取網址並分析；失敗時拋出 ValueError 供 UI 顯示。"""
     article, meta = fetch_article(url)
     return analyse_article(article, category, config=config, meta=meta)
+
+
+def analyse_pdf(
+    file_bytes: bytes,
+    filename: str,
+    category: str,
+    config: Optional[dict] = None,
+) -> dict:
+    """從上傳的 PDF 抽取正文並分析；失敗時拋出 ValueError 供 UI 顯示。"""
+    article, meta = extract_pdf(file_bytes, filename)
+    return analyse_article(article, category, config=config, meta=meta)
+
+
+# ── 基於正文的多輪問答 ────────────────────────────────────
+
+CHAT_SYSTEM_PROMPT = """你是一位嚴謹的文件分析助理。請根據【參考正文】回答使用者的問題。
+
+規則：
+- 只使用參考正文中明確出現或可直接推導的資訊作答，不得編造，不得引入外部知識。
+- 若正文中沒有答案是所需依據，請明確說「文中未提及」，不要猜測。
+- 盡量引用原文片段作為依據，讓使用者可以追溯。
+- 回答使用繁體中文，除非使用者以其他語言提問。
+- 保持簡潔、條理清晰；必要時用條列式。
+- 你記得本次對話中先前的所有問答，可據此回答後續追問。"""
+
+
+def build_chat_messages(
+    article: str,
+    history: list[dict],
+    question: str,
+) -> list[dict]:
+    """建立問答訊息：system 帶正文 → 歷史問答 → 本次問題。
+
+    history 格式：[{"role": "user"|"assistant", "content": str}, ...]
+    """
+    clean_history = [
+        {"role": m["role"], "content": str(m.get("content", ""))[:4000]}
+        for m in (history or [])
+        if m.get("role") in ("user", "assistant") and m.get("content")
+    ]
+    return [
+        {"role": "system", "content": CHAT_SYSTEM_PROMPT},
+        {"role": "user", "content": "【參考正文】\n" + article[:24000]},
+        *clean_history[-12:],  # 最近 6 輪，避免 context 無限增長
+        {"role": "user", "content": question},
+    ]
+
+
+def _call_llm_chat(messages: list[dict], config: dict) -> tuple[str, dict]:
+    """呼叫 LLM 做一般文字問答（非 JSON 輸出）。
+
+    與 _call_llm_json 差異：temperature=0.3，max_tokens 較小，適合對話。
+    """
+    from openai import OpenAI
+
+    base_url = config.get("LEARNING_LLM_URL", "https://api.deepseek.com/v1")
+    api_key = config.get("LEARNING_API_KEY", "")
+    model = config.get("LEARNING_LLM_MODEL", "deepseek-flash")
+
+    client = OpenAI(api_key=api_key or "not-set", base_url=base_url)
+    extra = {"thinking": {"type": "disabled"}} if "deepseek" in base_url.lower() else {}
+
+    usage: dict = {}
+    last_error: Exception | None = None
+    # 有 extra 時先試帶 thinking=disabled，失敗再降級；沒有則直接呼叫一次
+    attempts = (extra, {}) if extra else ({},)
+    for attempt_extra in attempts:
+        try:
+            kwargs = dict(
+                model=model, messages=messages,
+                temperature=0.3, max_tokens=2048, stream=False,
+            )
+            if attempt_extra:
+                kwargs["extra_body"] = attempt_extra
+            response = client.chat.completions.create(**kwargs)
+            if getattr(response, "usage", None):
+                usage = {
+                    "prompt_tokens": response.usage.prompt_tokens or 0,
+                    "completion_tokens": response.usage.completion_tokens or 0,
+                    "total_tokens": response.usage.total_tokens or 0,
+                }
+            return response.choices[0].message.content or "", usage
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            continue
+    raise RuntimeError(f"LLM 呼叫失敗：{last_error}")
+
+
+def chat_answer(
+    question: str,
+    article: str,
+    history: Optional[list[dict]] = None,
+    config: Optional[dict] = None,
+) -> tuple[str, dict]:
+    """基於正文回答問題（支援多輪）。
+
+    Returns:
+        tuple[str, dict]: (回答文字, token 用量)
+    """
+    from utils.generator import load_config
+
+    question = (question or "").strip()
+    if not question:
+        raise ValueError("問題不可為空")
+    if not article:
+        raise ValueError("沒有可用的正文，請先完成分析")
+
+    if config is None:
+        config = load_config()
+
+    if config.get("LEARNING_DEPLOYMENT", "local") == "local":
+        return (
+            "[Mock] 這是模擬回答。請將 LEARNING_DEPLOYMENT 設為 cloud 並設定 API Key "
+            "以獲得基於正文的真實回答。",
+            {},
+        )
+
+    messages = build_chat_messages(article, history or [], question)
+    return _call_llm_chat(messages, config)

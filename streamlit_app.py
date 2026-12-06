@@ -17,6 +17,7 @@ import os
 import re
 import json
 import streamlit as st
+from pathlib import Path
 from urllib.parse import urlparse
 from datetime import datetime, timezone
 from typing import Optional
@@ -1092,9 +1093,10 @@ def render_upload_and_generate_page(user: dict, config: dict) -> None:
 # ── 新聞分析頁面 ──────────────────────────────────────────
 
 def render_news_analysis_page(user: dict, config: dict) -> None:
-    """繪製新聞分析頁面：輸入網址 → 選擇類型 → 結構化抽取 → 下載 JSON"""
+    """繪製新聞分析頁面：來源（網址/PDF）→ 類型 → 抽取 → JSON + 多輪問答"""
     from utils.news_analysis import (
         analyse_url,
+        analyse_pdf,
         CATEGORY_EDUCATION,
         CATEGORY_FINANCE,
         CATEGORY_LABELS,
@@ -1104,21 +1106,43 @@ def render_news_analysis_page(user: dict, config: dict) -> None:
         '<div class="main-header">📰 新聞分析</div>',
         unsafe_allow_html=True,
     )
-    st.caption("輸入新聞網址，AI 自動抽取結構化資訊並分類，可下載 JSON")
+    st.caption("輸入網址或上傳 PDF，AI 抽取結構化資訊並分類，可下載 JSON、基於內容提問")
 
     st.info("""
     🔒 **隱私說明**
 
-    系統僅抓取該網址的公開正文內容用於本次分析，不會保存新聞內容，
-    分析結果只存在於目前工作階段。
+    系統僅處理本次提供的網址正文或上傳的 PDF，不會保存內容，
+    分析結果與對話只存在於目前工作階段。
     """)
 
-    # 1. 輸入網址
-    url = st.text_input(
-        "🌐 新聞網址",
-        placeholder="https://example.com/news/article",
-        key="news_url_input",
+    # 1. 選擇來源
+    source_type = st.radio(
+        "📥 內容來源",
+        options=["url", "pdf"],
+        format_func=lambda x: "🌐 網址" if x == "url" else "📄 上傳 PDF",
+        key="news_source_radio",
+        horizontal=True,
     )
+
+    url = ""
+    uploaded_pdf = None
+    if source_type == "url":
+        url = st.text_input(
+            "🌐 新聞網址",
+            placeholder="https://example.com/news/article",
+            key="news_url_input",
+        )
+    else:
+        uploaded_pdf = st.file_uploader(
+            "📄 選擇 PDF 檔案",
+            type=["pdf"],
+            key="news_pdf_uploader",
+            help="使用 PyMuPDF4LLM 抽取文字；掃描件需先 OCR",
+        )
+        if uploaded_pdf:
+            st.caption(
+                f"已選擇：{uploaded_pdf.name}（{len(uploaded_pdf.getvalue()) / 1024:.0f} KB）"
+            )
 
     # 2. 選擇分析類型
     category = st.radio(
@@ -1137,8 +1161,15 @@ def render_news_analysis_page(user: dict, config: dict) -> None:
 
     # 3. 執行分析
     if st.button("🔍 開始分析", type="primary", use_container_width=True, key="btn_news_analyse"):
-        if not url or not url.strip():
-            st.warning("⚠️ 請先輸入新聞網址。")
+        missing = (
+            (source_type == "url" and not (url or "").strip())
+            or (source_type == "pdf" and uploaded_pdf is None)
+        )
+        if missing:
+            st.warning(
+                "⚠️ 請先輸入新聞網址。" if source_type == "url"
+                else "⚠️ 請先上傳 PDF 檔案。"
+            )
             return
 
         if not deduct_credit(user["id"]):
@@ -1149,10 +1180,18 @@ def render_news_analysis_page(user: dict, config: dict) -> None:
         status = st.empty()
 
         try:
-            progress.progress(15, "正在抓取網頁正文...")
-            status.info("🌐 正在抓取網頁並提取正文...")
-
-            result = analyse_url(url.strip(), category, config=config)
+            if source_type == "url":
+                progress.progress(15, "正在抓取網頁正文...")
+                status.info("🌐 正在抓取網頁並提取正文...")
+                result = analyse_url(url.strip(), category, config=config)
+                source_label = url.strip()
+            else:
+                progress.progress(15, "正在抽取 PDF 正文...")
+                status.info("📄 正在用 PyMuPDF4LLM 抽取 PDF 文字...")
+                result = analyse_pdf(
+                    uploaded_pdf.getvalue(), uploaded_pdf.name, category, config=config
+                )
+                source_label = uploaded_pdf.name
 
             progress.progress(85, "正在整理分析結果...")
             status.info("📊 正在整理結構化結果...")
@@ -1176,8 +1215,12 @@ def render_news_analysis_page(user: dict, config: dict) -> None:
 
             progress.progress(100, "完成！")
             status.success("✅ 分析完成！")
+
+            # 正文供問答使用（不落盤）；從 result 剝離避免下載的 JSON 被撐大
+            st.session_state["news_article"] = result.pop("article", "")
             st.session_state["news_result"] = result
-            st.session_state["news_result_url"] = url.strip()
+            st.session_state["news_result_url"] = source_label
+            st.session_state["news_chat_messages"] = []
 
         except ValueError as exc:
             progress.empty()
@@ -1227,7 +1270,11 @@ def render_news_analysis_page(user: dict, config: dict) -> None:
         st.json(result)
 
     json_bytes = json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")
-    safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", urlparse(url.strip()).netloc)[:40] or "news"
+    source_label = st.session_state.get("news_result_url", "")
+    if meta.get("source_type") == "pdf":
+        safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", Path(source_label).stem)[:40] or "pdf"
+    else:
+        safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", urlparse(source_label).netloc)[:40] or "news"
     filename = f"news_{meta.get('category', 'analysis')}_{safe_name}.json"
     st.download_button(
         label="⬇️ 下載 JSON",
@@ -1237,6 +1284,69 @@ def render_news_analysis_page(user: dict, config: dict) -> None:
         use_container_width=True,
         key="btn_download_news_json",
     )
+
+    # 5. 基於正文的多輪問答
+    _render_news_chat(user, config)
+
+
+def _render_news_chat(user: dict, config: dict) -> None:
+    """顯示基於已抽取正文的多輪問答區"""
+    from utils.news_analysis import chat_answer
+
+    article = st.session_state.get("news_article", "")
+    if not article:
+        return
+
+    st.markdown("---")
+    st.markdown("### 💬 內容問答")
+    st.caption("可針對剛才的網頁或 PDF 內容連續提問，助理只依據原文回答。")
+
+    messages = st.session_state.setdefault("news_chat_messages", [])
+
+    # 顯示歷史對話
+    for msg in messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+
+    # 輸入新問題
+    question = st.chat_input("輸入你想問的問題…", key="news_chat_input")
+    if not question:
+        return
+
+    # 立即顯示使用者訊息
+    messages.append({"role": "user", "content": question})
+    with st.chat_message("user"):
+        st.markdown(question)
+
+    with st.chat_message("assistant"):
+        thinking = st.empty()
+        thinking.markdown("⏳ 正在根據原文查找答案…")
+        try:
+            answer, usage = chat_answer(
+                question,
+                article,
+                history=messages[:-1],  # 不含本次問題，函式內部會補上
+                config=config,
+            )
+            thinking.markdown(answer)
+            messages.append({"role": "assistant", "content": answer})
+
+            # 記錄 token 用量（問答也計入統計，但不扣配額）
+            if usage and isinstance(usage, dict):
+                try:
+                    record_token_usage(
+                        user_id=user["id"],
+                        prompt_tokens=usage.get("prompt_tokens", 0),
+                        completion_tokens=usage.get("completion_tokens", 0),
+                        total_tokens=usage.get("total_tokens", 0),
+                        model=config.get("LEARNING_LLM_MODEL", "unknown"),
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            thinking.error(f"❌ 回答失敗：{exc}")
+
+    st.rerun()
 
 
 def _render_education_result(data: dict) -> None:
